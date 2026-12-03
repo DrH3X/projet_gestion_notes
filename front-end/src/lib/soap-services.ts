@@ -405,8 +405,19 @@ export async function assignerEnseignantClasses(userId: string, classeIds: strin
   return callSoap<AssignResult>("sections", "assignerEnseignantClasses", { userId, classeIds: { uuid: classeIds } }, { token });
 }
 export async function consulterAffectationsEnseignant(userId: string, token: string) {
-  const res = await callSoap<{ affectations: Affectations }>("sections", "consulterAffectationsEnseignant", { userId }, { token });
-  return res.affectations;
+  const res = await callSoap<{ affectations: { sections: unknown; classes: unknown } }>(
+    "sections",
+    "consulterAffectationsEnseignant",
+    { userId },
+    { token },
+  );
+  const aff = res?.affectations;
+  // SOAP renvoie un objet unique (et non un tableau) quand il n'y a qu'un seul
+  // élément — unwrapList cohérent avec listerSections / listerClasses.
+  return {
+    sections: unwrapList(aff?.sections) as Section[],
+    classes: unwrapList(aff?.classes) as Classe[],
+  };
 }
 export async function assignerEtudiantSection(etudiantId: string, sectionId: string, classeId: string, token: string) {
   return callSoap<AssignResult>("sections", "assignerEtudiantSection", { etudiantId, sectionId, classeId }, { token });

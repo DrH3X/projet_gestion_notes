@@ -31,6 +31,7 @@ import {
 } from "@/components/ui/sheet";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Select,
   SelectContent,
@@ -104,15 +105,29 @@ export function AdminAccounts() {
       if (values.role === "etudiant") {
         if (values.dateNaissance) body.dateNaissance = values.dateNaissance;
         if (values.adresse?.trim()) body.adresse = values.adresse.trim();
-      }
-      if (values.role === "etudiant" || values.role === "enseignant") {
         if (values.classe) body.classe = values.classe;
         if ((values as any).sectionId) body.sectionId = (values as any).sectionId;
         if ((values as any).classeId) body.classeId = (values as any).classeId;
       }
-      await api.accounts.create(body);
+      const compte = (await api.accounts.create(body)) as Compte;
 
-      toast.success("Compte créé avec succès");
+      // Enseignant : affectation multi-sections + multi-classes après création.
+      if (values.role === "enseignant") {
+        const userId = compte.id;
+        const sectionIds: string[] = (values as any).sectionIds ?? [];
+        const classeIds: string[] = (values as any).classeIds ?? [];
+        if (sectionIds.length) {
+          await api.sections.assignTeacherSections(userId, sectionIds);
+        }
+        if (classeIds.length) {
+          await api.sections.assignTeacherClasses(userId, classeIds);
+        }
+        toast.success(
+          `Compte enseignant créé${sectionIds.length ? ` · ${sectionIds.length} section(s)` : ""}${classeIds.length ? ` · ${classeIds.length} classe(s)` : ""}.`,
+        );
+      } else {
+        toast.success("Compte créé avec succès");
+      }
       setCreateOpen(false);
       await reload();
     } catch (err) {
@@ -362,20 +377,40 @@ function CreateAccountDialog({
   });
 
   const role = watch("role");
-  const classe = watch("classe");
 
   // Dynamic sections & classes from the backend
   const { sections, classes: allClasses } = useSectionsClasses();
+
+  // --- Étudiant : section + classe uniques ---
   const [selectedSectionId, setSelectedSectionId] = useState("");
   const [selectedClasseId, setSelectedClasseId] = useState("");
   const filteredClasses = selectedSectionId
     ? allClasses.filter((c) => c.sectionId === selectedSectionId)
     : allClasses;
-
   function onClasseSelect(classeId: string) {
     setSelectedClasseId(classeId);
     const c = allClasses.find((x) => x.id === classeId);
     if (c) setValue("classe", c.nom);
+  }
+
+  // --- Enseignant : sections + classes multiples (multi-affectation) ---
+  const [selectedSectionIds, setSelectedSectionIds] = useState<string[]>([]);
+  const [selectedClasseIds, setSelectedClasseIds] = useState<string[]>([]);
+  function toggleSection(id: string) {
+    setSelectedSectionIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  }
+  function toggleClasse(id: string) {
+    setSelectedClasseIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  }
+  function resetSelections() {
+    setSelectedSectionId("");
+    setSelectedClasseId("");
+    setSelectedSectionIds([]);
+    setSelectedClasseIds([]);
   }
 
   return (
@@ -386,26 +421,24 @@ function CreateAccountDialog({
           <DialogDescription>
           </DialogDescription>
         </DialogHeader>
-        <form onSubmit={handleSubmit((vals) => {
-              const enhanced: any = { ...vals };
-
-if (selectedSectionId) {
-  enhanced.sectionId = selectedSectionId;
-}
-
-if (selectedClasseId) {
-  enhanced.classeId = selectedClasseId;
-
-  const c = allClasses.find((x) => x.id === selectedClasseId);
-
-  if (c) {
-    enhanced.classe = c.nom;
-  }
-}
-
-return onSubmit(enhanced as CreateValues);
-              return onSubmit(enhanced as EditValues);
-            })} className="space-y-4">
+        <form
+          onSubmit={handleSubmit((vals) => {
+            const enhanced: any = { ...vals };
+            if (vals.role === "enseignant") {
+              enhanced.sectionIds = selectedSectionIds;
+              enhanced.classeIds = selectedClasseIds;
+            } else if (vals.role === "etudiant") {
+              if (selectedSectionId) enhanced.sectionId = selectedSectionId;
+              if (selectedClasseId) {
+                enhanced.classeId = selectedClasseId;
+                const c = allClasses.find((x) => x.id === selectedClasseId);
+                if (c) enhanced.classe = c.nom;
+              }
+            }
+            return onSubmit(enhanced as CreateValues);
+          })}
+          className="space-y-4"
+        >
           <div className="grid grid-cols-2 gap-3">
             <Field label="Nom" error={errors.nom?.message}>
               <Input {...register("nom")} />
@@ -421,7 +454,7 @@ return onSubmit(enhanced as CreateValues);
             <Input type="password" {...register("motDePasse")} placeholder="••••••" />
           </Field>
           <Field label="Rôle" error={errors.role?.message}>
-            <Select value={role} onValueChange={(v) => setValue("role", v as Role)}>
+            <Select value={role} onValueChange={(v) => { setValue("role", v as Role); resetSelections(); }}>
               <SelectTrigger>
                 <SelectValue placeholder="Sélectionner…" />
               </SelectTrigger>
@@ -442,7 +475,7 @@ return onSubmit(enhanced as CreateValues);
               </Field>
             </>
           )}
-          {(role === "etudiant" || role === "enseignant") && (
+          {role === "etudiant" && (
             <>
               <Field label="Section" error={!selectedSectionId ? "Section requise" : undefined}>
                 <Select value={selectedSectionId} onValueChange={(v) => { setSelectedSectionId(v); setSelectedClasseId(""); }}>
@@ -467,6 +500,52 @@ return onSubmit(enhanced as CreateValues);
                     ))}
                   </SelectContent>
                 </Select>
+              </Field>
+            </>
+          )}
+
+          {role === "enseignant" && (
+            <>
+              
+              <Field label="Section(s) affectée(s)">
+                {sections.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">Aucune section disponible.</p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 rounded-md border border-border p-3 max-h-40 overflow-y-auto">
+                    {sections.map((s) => (
+                      <label key={s.id} className="flex items-center gap-2 text-sm cursor-pointer">
+                        <Checkbox
+                          checked={selectedSectionIds.includes(s.id)}
+                          onCheckedChange={() => toggleSection(s.id)}
+                        />
+                        {s.nom}
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </Field>
+              <Field label="Classe(s) affectée(s)">
+                {allClasses.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">Aucune classe disponible.</p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 rounded-md border border-border p-3 max-h-40 overflow-y-auto">
+                    {allClasses.map((c) => {
+                      const sec = sections.find((s) => s.id === c.sectionId);
+                      return (
+                        <label key={c.id} className="flex items-center gap-2 text-sm cursor-pointer">
+                          <Checkbox
+                            checked={selectedClasseIds.includes(c.id)}
+                            onCheckedChange={() => toggleClasse(c.id)}
+                          />
+                          <span>{c.nom}</span>
+                          {sec && (
+                            <span className="text-xs text-muted-foreground">({sec.nom})</span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
               </Field>
             </>
           )}

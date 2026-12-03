@@ -1,37 +1,34 @@
 "use client";
 
+// Enseignant · « Saisie des notes » — saisie par classe et par matière.
+//
+// Flux : Section → Classe → Matière → tableau (une ligne par étudiant de la
+// classe, colonnes DS / examen / TP pour la matière sélectionnée). Chaque
+// cellule est éditable en ligne (création / modification / suppression).
+//
+// Les étudiants sont filtrés par classe (classeId) parmi les étudiants de
+// l'enseignant ; les notes sont chargées pour la matière sélectionnée puis
+// filtrées aux étudiants de la classe.
+
 import { useMemo, useState } from "react";
-import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
-import { z } from "zod";
-import {
-  Plus,
-  Pencil,
-  Trash2,
-  Loader2,
-  ClipboardList,
-  RefreshCw,
-} from "lucide-react";
+import { ClipboardList, RefreshCw, Info, Users } from "lucide-react";
 import { api } from "@/lib/api-client";
-import { useSectionsClasses } from "@/hooks/use-sections-classes";
 import { useAsync } from "@/hooks/use-async";
+import { useAuth } from "@/store/auth-store";
 import { toast } from "sonner";
 import { SectionHeader } from "@/components/shared/section-header";
 import { StatCard } from "@/components/shared/stat-card";
-import { TableSkeleton, CardGridSkeleton } from "@/components/shared/loading";
 import { ErrorState } from "@/components/shared/error-state";
-import { DataTable, type Column } from "@/components/tables/data-table";
-import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/shared/empty-state";
+import { TableSkeleton } from "@/components/shared/loading";
+import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+  StudentGradeGrid,
+  NOTE_TYPE_OPTIONS,
+  noteColor,
+} from "@/components/shared/student-grade-grid";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import {
   Select,
   SelectContent,
@@ -39,713 +36,319 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { ConfirmDialog } from "@/components/shared/confirm-dialog";
-import { TypeNoteBadge, NoteValue } from "@/components/shared/badges";
-import type { Dossier, Matiere, Note, SoapFault, TypeNote } from "@/types";
+import { cn } from "@/lib/utils";
+import type {
+  Affectations,
+  Dossier,
+  Matiere,
+  Note,
+  SoapFault,
+} from "@/types";
 
-const TYPE_OPTIONS: { value: TypeNote; label: string }[] = [
-  { value: "DS", label: "DS" },
-  { value: "examen", label: "Examen" },
-  { value: "TP", label: "TP" },
-];
-
-const createSchema = z.object({
-  etudiantId: z.string().min(1, "Étudiant requis"),
-  matiereId: z.string().min(1, "Matière requise"),
-  type: z.enum(["DS", "examen", "TP"]),
-  valeur: z
-    .number()
-    .refine((v) => !Number.isNaN(v) && v >= 0 && v <= 20, {
-      message: "La note doit être comprise entre 0 et 20",
-    }),
-});
-
-type CreateValues = z.infer<typeof createSchema>;
-
-const editSchema = z.object({
-  type: z.enum(["DS", "examen", "TP"]),
-  valeur: z
-    .number()
-    .refine((v) => !Number.isNaN(v) && v >= 0 && v <= 20, {
-      message: "La note doit être comprise entre 0 et 20",
-    }),
-});
-
-type EditValues = z.infer<typeof editSchema>;
+/** Coerce a SOAP list-wrapper (single object or array) into a clean array. */
+function toArray<T>(x: T | T[] | undefined | null): T[] {
+  if (Array.isArray(x)) return x;
+  if (x) return [x];
+  return [];
+}
 
 export function TeacherGrades() {
-  const [filterMatiere, setFilterMatiere] = useState("");
-  const [filterEtudiant, setFilterEtudiant] = useState("");
-  const [createOpen, setCreateOpen] = useState(false);
-  const [editTarget, setEditTarget] = useState<Note | null>(null);
+  const [selectedSectionId, setSelectedSectionId] = useState("");
+  const [selectedClasseId, setSelectedClasseId] = useState("");
+  const [selectedMatiereId, setSelectedMatiereId] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<Note | null>(null);
-  const [submitting, setSubmitting] = useState(false);
 
-  // Subjects the teacher owns (for both the filter dropdown and the create dialog).
+  // Sections + classes affectées à l'enseignant (restreint à ses affectations).
+  const user = useAuth((s) => s.user);
+  const assignments = useAsync<Affectations>(
+    () =>
+      user?.id
+        ? api.sections.teacherAssignments(user.id)
+        : Promise.resolve({ sections: [], classes: [] } as Affectations),
+    [user?.id],
+  );
+  const sections = toArray(assignments.data?.sections);
+  const classes = toArray(assignments.data?.classes);
+  const scLoading = assignments.loading;
+  const scError = assignments.error;
+  const refreshSC = () => void assignments.refetch();
+  // Matières de l'enseignant.
   const subjects = useAsync<Matiere[]>(() => api.subjects.myList(), []);
-  // Students the teacher can grade (for the filter dropdown + create dialog).
+  // Étudiants rattachés à l'enseignant (toutes classes confondues).
   const students = useAsync<Dossier[]>(() => api.students.teacherList(), []);
-  // Notes belonging to the teacher, optionally filtered.
+  // Notes de la matière sélectionnée (tous étudiants confondus).
   const notes = useAsync<Note[]>(
     () =>
-      api.notes.teacherList(
-        filterMatiere || undefined,
-        filterEtudiant || undefined,
-      ),
-    [filterMatiere, filterEtudiant],
+      selectedMatiereId
+        ? api.notes.teacherList(selectedMatiereId)
+        : Promise.resolve([] as Note[]),
+    [selectedMatiereId],
   );
 
-  async function reload() {
-    await Promise.all([subjects.refetch(), students.refetch(), notes.refetch()]);
-  }
+  const filteredClasses = selectedSectionId
+    ? classes.filter((c) => c.sectionId === selectedSectionId)
+    : classes;
+  const filteredStudents = useMemo(
+    () =>
+      (students.data ?? []).filter(
+        (s) => !selectedClasseId || s.classeId === selectedClasseId,
+      ),
+    [students.data, selectedClasseId],
+  );
+  const filteredNotes = useMemo(
+    () =>
+      (notes.data ?? []).filter((n) =>
+        filteredStudents.some((s) => s.id === n.etudiantId),
+      ),
+    [notes.data, filteredStudents],
+  );
+  const selectedMatiere = (subjects.data ?? []).find(
+    (m) => m.id === selectedMatiereId,
+  );
+  const selectedClasse = classes.find((c) => c.id === selectedClasseId);
+  const selectedSection = sections.find((s) => s.id === selectedSectionId);
 
-  async function reloadNotes() {
-    await notes.refetch();
-  }
+  const loading = scLoading || subjects.loading || students.loading;
+  const error = scError ?? subjects.error ?? students.error;
 
+  const reload = () => {
+    refreshSC();
+    void subjects.refetch();
+    void students.refetch();
+    void notes.refetch();
+  };
+  const reloadNotes = () => void notes.refetch();
+
+  const totalCells = filteredStudents.length * NOTE_TYPE_OPTIONS.length;
+  const filledCells = filteredNotes.length;
   const summary = useMemo(() => {
-    const arr = notes.data ?? [];
-    if (arr.length === 0) return { count: 0, moyenne: null };
-    const sum = arr.reduce((s, n) => s + (n.valeur || 0), 0);
-    return { count: arr.length, moyenne: sum / arr.length };
-  }, [notes.data]);
+    if (filteredNotes.length === 0)
+      return { count: 0, moyenne: null as number | null };
+    const sum = filteredNotes.reduce((s, n) => s + (n.valeur || 0), 0);
+    return { count: filteredNotes.length, moyenne: sum / filteredNotes.length };
+  }, [filteredNotes]);
 
-  const loading = subjects.loading || students.loading || notes.loading;
-  const firstError = subjects.error ?? students.error ?? notes.error;
-
-  async function onCreate(values: CreateValues) {
-    setSubmitting(true);
-    try {
-      await api.notes.create({
-        etudiantId: values.etudiantId,
-        matiereId: values.matiereId,
-        valeur: values.valeur,
-        type: values.type,
-      });
-      toast.success("Note saisie avec succès");
-      setCreateOpen(false);
-      await reloadNotes();
-    } catch (err) {
-      toast.error((err as SoapFault).message || "Échec de la saisie");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function onEdit(values: EditValues) {
-    if (!editTarget) return;
-    setSubmitting(true);
-    try {
-      await api.notes.update({
-        id: editTarget.id,
-        valeur: values.valeur,
-        type: values.type,
-      });
-      toast.success("Note modifiée");
-      setEditTarget(null);
-      await reloadNotes();
-    } catch (err) {
-      toast.error((err as SoapFault).message || "Échec de la modification");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function onDelete() {
+  async function onDeleteConfirm() {
     if (!deleteTarget) return;
     try {
       await api.notes.remove(deleteTarget.id);
       toast.success("Note supprimée");
       setDeleteTarget(null);
-      await reloadNotes();
+      reloadNotes();
     } catch (err) {
       toast.error((err as SoapFault).message || "Échec de la suppression");
       setDeleteTarget(null);
     }
   }
 
-  const columns: Column<Note>[] = [
-    {
-      key: "etudiant",
-      header: "Étudiant",
-      sortValue: (r) => `${r.etudiantNom} ${r.etudiantPrenom}`,
-      cell: (r) => (
-        <div>
-          <p className="font-medium">
-            {r.etudiantNom} {r.etudiantPrenom}
-          </p>
-          <p className="text-xs text-muted-foreground font-mono">
-            {r.etudiantId}
-          </p>
-        </div>
-      ),
-    },
-    {
-      key: "matiere",
-      header: "Matière",
-      sortValue: (r) => r.matiereIntitule,
-      cell: (r) => (
-        <div>
-          <p className="font-medium">{r.matiereIntitule}</p>
-          <p className="text-xs text-muted-foreground font-mono">{r.matiereId}</p>
-        </div>
-      ),
-    },
-    {
-      key: "type",
-      header: "Type",
-      className: "w-[100px]",
-      cell: (r) => <TypeNoteBadge type={r.type} />,
-      sortValue: (r) => r.type,
-    },
-    {
-      key: "valeur",
-      header: "Note",
-      className: "w-[110px] text-right",
-      sortValue: (r) => r.valeur,
-      cell: (r) => (
-        <div className="text-right">
-          <span className="text-lg">
-            <NoteValue value={r.valeur} />
-          </span>
-          <span className="text-xs text-muted-foreground"> / 20</span>
-        </div>
-      ),
-    },
-    {
-      key: "actions",
-      header: "",
-      className: "text-right",
-      headerClassName: "w-[100px]",
-      cell: (r) => (
-        <div className="flex items-center justify-end gap-1">
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-8 w-8"
-            onClick={() => setEditTarget(r)}
-            title="Modifier"
-          >
-            <Pencil className="h-4 w-4" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-8 w-8 text-destructive hover:text-destructive"
-            onClick={() => setDeleteTarget(r)}
-            title="Supprimer"
-          >
-            <Trash2 className="h-4 w-4" />
-          </Button>
-        </div>
-      ),
-    },
-  ];
-
   return (
     <div className="space-y-6">
       <SectionHeader
         title="Saisie des notes"
-        description="Saisissez, modifiez ou supprimez les notes de vos étudiants."
+        description="Sélectionnez une section, une classe et une matière, puis saisissez les notes DS / examen / TP de chaque étudiant dans la grille."
         actions={
-          <Button onClick={() => setCreateOpen(true)} disabled={loading && !subjects.data}>
-            <Plus className="h-4 w-4" />
-            Nouvelle note
+          <Button variant="outline" onClick={reload} disabled={loading}>
+            <RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} />
+            Actualiser
           </Button>
         }
       />
 
-      {/* Filter bar */}
-      <div className="grid gap-3 sm:grid-cols-2">
-        <div className="space-y-1.5">
-          <label className="text-xs text-muted-foreground">Matière</label>
+      {/* Filtres : Section → Classe → Matière */}
+      <div className="grid gap-3 sm:grid-cols-3">
+        <FilterField label="Section">
           <Select
-            value={filterMatiere || "all"}
-            onValueChange={(v) => setFilterMatiere(v === "all" ? "" : v)}
+            value={selectedSectionId || "all"}
+            onValueChange={(v) => {
+              setSelectedSectionId(v === "all" ? "" : v);
+              setSelectedClasseId("");
+            }}
           >
             <SelectTrigger className="h-9">
-              <SelectValue placeholder="Toutes mes matières" />
+              <SelectValue placeholder="Toutes les sections" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">Toutes mes matières</SelectItem>
+              <SelectItem value="all">Toutes les sections</SelectItem>
+              {sections.map((s) => (
+                <SelectItem key={s.id} value={s.id}>
+                  {s.nom}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </FilterField>
+
+        <FilterField label="Classe">
+          <Select
+            value={selectedClasseId || "all"}
+            onValueChange={(v) => setSelectedClasseId(v === "all" ? "" : v)}
+            disabled={filteredClasses.length === 0}
+          >
+            <SelectTrigger className="h-9">
+              <SelectValue
+                placeholder={
+                  filteredClasses.length === 0
+                    ? "Aucune classe"
+                    : "Toutes les classes"
+                }
+              />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">Toutes les classes</SelectItem>
+              {filteredClasses.map((c) => (
+                <SelectItem key={c.id} value={c.id}>
+                  {c.nom}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </FilterField>
+
+        <FilterField label="Matière">
+          <Select
+            value={selectedMatiereId || "all"}
+            onValueChange={(v) => setSelectedMatiereId(v === "all" ? "" : v)}
+          >
+            <SelectTrigger className="h-9">
+              <SelectValue placeholder="Sélectionner une matière" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">— Choisir —</SelectItem>
               {(subjects.data ?? []).map((m) => (
                 <SelectItem key={m.id} value={m.id}>
-                  {m.intitule}
+                  {m.intitule} (×{m.coefficient})
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
-        </div>
-
-        <div className="space-y-1.5">
-          <label className="text-xs text-muted-foreground">Étudiant</label>
-          <Select
-            value={filterEtudiant || "all"}
-            onValueChange={(v) => setFilterEtudiant(v === "all" ? "" : v)}
-          >
-            <SelectTrigger className="h-9">
-              <SelectValue placeholder="Tous mes étudiants" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">Tous mes étudiants</SelectItem>
-              {(students.data ?? []).map((s) => (
-                <SelectItem key={s.id} value={s.id}>
-                  {s.nom} {s.prenom} {s.matricule ? `(${s.matricule})` : ""}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
+        </FilterField>
       </div>
 
-      {/* Summary */}
+      {/* États */}
       {loading ? (
-        <CardGridSkeleton count={2} />
+        <TableSkeleton rows={6} cols={6} />
+      ) : error ? (
+        <ErrorState error={error} onRetry={reload} />
+      ) : !selectedMatiereId || !selectedMatiere ? (
+        <EmptyState
+          icon={ClipboardList}
+          title="Sélectionnez une matière"
+          description="Choisissez une section, une classe et une matière pour afficher la grille de saisie des notes de vos étudiants."
+        />
+      ) : filteredStudents.length === 0 ? (
+        <EmptyState
+          icon={Users}
+          title="Aucun étudiant"
+          description={
+            selectedClasse
+              ? `Aucun étudiant ne vous est rattaché dans la classe ${selectedClasse.nom}.`
+              : "Aucun étudiant ne vous est rattaché pour ce filtre."
+          }
+        />
+      ) : notes.loading ? (
+        <TableSkeleton rows={filteredStudents.length} cols={6} />
+      ) : notes.error ? (
+        <ErrorState error={notes.error} onRetry={reloadNotes} />
       ) : (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <StatCard
-            label="Notes affichées"
-            value={summary.count}
-            hint={summary.count === 0 ? "Aucune note" : "note(s) filtrée(s)"}
-            icon={ClipboardList}
-            accent="default"
+        <>
+          {/* Bannière de contexte */}
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-dashed border-border bg-muted/40 px-4 py-2 text-sm">
+            <Info className="h-4 w-4 text-muted-foreground" />
+            <span className="font-medium">{selectedMatiere.intitule}</span>
+            <Badge variant="outline" className="ml-1">
+              ×{selectedMatiere.coefficient}
+            </Badge>
+            {selectedSection ? (
+              <Badge variant="outline">{selectedSection.nom}</Badge>
+            ) : null}
+            {selectedClasse ? (
+              <Badge variant="outline">{selectedClasse.nom}</Badge>
+            ) : null}
+            <span className="text-muted-foreground">
+              · {filteredStudents.length} étudiant(s) · {filledCells} /{" "}
+              {totalCells} notes saisies · Saisissez une valeur puis appuyez sur{" "}
+              <kbd className="rounded bg-background px-1 py-0.5 font-mono text-xs">
+                Entrée
+              </kbd>
+              .
+            </span>
+          </div>
+
+          {/* Cartes de synthèse */}
+          <div className="grid gap-4 sm:grid-cols-3">
+            <StatCard
+              label="Étudiants affichés"
+              value={filteredStudents.length}
+              hint="étudiant(s) dans la classe"
+              icon={Users}
+              accent="info"
+            />
+            <StatCard
+              label="Notes saisies"
+              value={summary.count}
+              hint={`sur ${totalCells} cases`}
+              icon={ClipboardList}
+              accent="default"
+            />
+            <StatCard
+              label="Moyenne des notes"
+              value={
+                summary.moyenne !== null ? summary.moyenne.toFixed(2) : "—"
+              }
+              hint={summary.moyenne !== null ? "/ 20" : "Aucune note"}
+              icon={ClipboardList}
+              accent={
+                summary.moyenne === null
+                  ? "default"
+                  : summary.moyenne >= 10
+                    ? "success"
+                    : "danger"
+              }
+            />
+          </div>
+
+          {/* Grille de saisie (lignes = étudiants, colonnes DS/examen/TP) */}
+          <StudentGradeGrid
+            matiere={selectedMatiere}
+            students={filteredStudents}
+            notes={filteredNotes}
+            onSaved={reloadNotes}
+            onDelete={(n) => setDeleteTarget(n)}
           />
-          <StatCard
-            label="Moyenne des notes affichées"
-            value={summary.moyenne !== null ? summary.moyenne.toFixed(2) : "—"}
-            hint={summary.moyenne !== null ? "/ 20" : "Aucune note"}
-            icon={ClipboardList}
-            accent={
-              summary.moyenne === null
-                ? "default"
-                : summary.moyenne >= 10
-                ? "success"
-                : "danger"
-            }
-          />
-          <StatCard
-            label="Matières couvertes"
-            value={new Set((notes.data ?? []).map((n) => n.matiereId)).size}
-            hint="matière(s) distincte(s)"
-            icon={ClipboardList}
-            accent="info"
-          />
-        </div>
+        </>
       )}
 
-      {/* Notes table */}
-      {loading ? (
-        <TableSkeleton rows={6} cols={5} />
-      ) : firstError ? (
-        <ErrorState error={firstError} onRetry={reload} />
-      ) : (
-        <DataTable
-          data={notes.data ?? []}
-          columns={columns}
-          rowKey={(r) => r.id}
-          searchKeys={[
-            (r) => `${r.etudiantNom} ${r.etudiantPrenom} ${r.matiereIntitule}`,
-          ]}
-          searchPlaceholder="Rechercher par étudiant, matière…"
-          emptyTitle="Aucune note"
-          emptyDescription="Aucune note ne correspond aux filtres sélectionnés."
-        />
-      )}
-
-      {/* Create dialog */}
-      {createOpen && (
-        <NoteCreateDialog
-          subjects={subjects.data ?? []}
-          students={students.data ?? []}
-          subjectsLoading={subjects.loading}
-          studentsLoading={students.loading}
-          subjectsError={subjects.error}
-          studentsError={students.error}
-          onReloadStudents={students.refetch}
-          submitting={submitting}
-          onClose={() => setCreateOpen(false)}
-          onSubmit={onCreate}
-        />
-      )}
-
-      {/* Edit dialog */}
-      {editTarget && (
-        <NoteEditDialog
-          note={editTarget}
-          submitting={submitting}
-          onClose={() => setEditTarget(null)}
-          onSubmit={onEdit}
-        />
-      )}
-
-      {/* Delete confirm */}
+      {/* Confirmation de suppression (partagée) */}
       <ConfirmDialog
         open={!!deleteTarget}
         onOpenChange={(o) => !o && setDeleteTarget(null)}
         title="Supprimer la note ?"
         description={
-          `Cette action supprimera la note de ${deleteTarget?.etudiantNom} ${deleteTarget?.etudiantPrenom} ` +
-          `en ${deleteTarget?.matiereIntitule} (${deleteTarget?.type}). ` +
-          `Cette opération est irréversible.`
+          deleteTarget
+            ? `Cette action supprimera définitivement la note ${deleteTarget.type} (${Number(
+                deleteTarget.valeur,
+              ).toFixed(2)}/20) de ${deleteTarget.etudiantNom} ${deleteTarget.etudiantPrenom} en ${deleteTarget.matiereIntitule}. Cette opération est irréversible.`
+            : ""
         }
         confirmLabel="Supprimer"
         destructive
-        onConfirm={onDelete}
+        onConfirm={onDeleteConfirm}
       />
     </div>
   );
 }
 
-function Field({ label, error, children }: { label: string; error?: string; children: React.ReactNode }) {
+function FilterField({
+  label,
+  children,
+}: {
+  label: string;
+  children: React.ReactNode;
+}) {
   return (
     <div className="space-y-1.5">
-      <Label className="text-xs">{label}</Label>
+      <label className="text-xs text-muted-foreground">{label}</label>
       {children}
-      {error && <p className="text-xs text-destructive">{error}</p>}
     </div>
-  );
-}
-
-interface NoteCreateDialogProps {
-  subjects: Matiere[];
-  students: Dossier[];
-  subjectsLoading: boolean;
-  studentsLoading: boolean;
-  subjectsError: SoapFault | null;
-  studentsError: SoapFault | null;
-  onReloadStudents: () => Promise<void>;
-  submitting: boolean;
-  onClose: () => void;
-  onSubmit: (v: CreateValues) => Promise<void> | void;
-}
-
-function NoteCreateDialog({
-  subjects,
-  students,
-  subjectsLoading,
-  studentsLoading,
-  subjectsError,
-  studentsError,
-  onReloadStudents,
-  submitting,
-  onClose,
-  onSubmit,
-}: NoteCreateDialogProps) {
-  const {
-    register,
-    handleSubmit,
-    watch,
-    setValue,
-    formState: { errors },
-  } = useForm<CreateValues>({
-    resolver: zodResolver(createSchema),
-    defaultValues: {
-      etudiantId: "",
-      matiereId: "",
-      type: "DS",
-      valeur: 10,
-    },
-  });
-
-  const etudiantId = watch("etudiantId");
-  const matiereId = watch("matiereId");
-  const type = watch("type");
-  const { sections, classes, loading: sectionsClassesLoading } = useSectionsClasses();
-  const [selectedSectionId, setSelectedSectionId] = useState("");
-  const [selectedClasseId, setSelectedClasseId] = useState("");
-  const filteredClasses = selectedSectionId
-    ? classes.filter((classe) => classe.sectionId === selectedSectionId)
-    : classes;
-  const filteredStudents = students.filter((student) => {
-    if (selectedSectionId && student.sectionId !== selectedSectionId) return false;
-    if (selectedClasseId && student.classeId !== selectedClasseId) return false;
-    return true;
-  });
-
-  return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-lg max-h-[90vh] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle>Nouvelle note</DialogTitle>
-        </DialogHeader>
-        <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label="Section">
-              <Select
-                value={selectedSectionId || "all"}
-                onValueChange={(value) => {
-                  setSelectedSectionId(value === "all" ? "" : value);
-                  setSelectedClasseId("");
-                  setValue("etudiantId", "");
-                }}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Toutes les sections" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">Toutes les sections</SelectItem>
-                  {sections.map((section) => (
-                    <SelectItem key={section.id} value={section.id}>{section.nom}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-            <Field label="Classe">
-              <Select
-                value={selectedClasseId || "all"}
-                onValueChange={(value) => {
-                  setSelectedClasseId(value === "all" ? "" : value);
-                  setValue("etudiantId", "");
-                }}
-                disabled={sectionsClassesLoading || filteredClasses.length === 0}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Toutes les classes" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">Toutes les classes</SelectItem>
-                  {filteredClasses.map((classe) => (
-                    <SelectItem key={classe.id} value={classe.id}>{classe.nom}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-          </div>
-          <div className="flex justify-end">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={onReloadStudents}
-              disabled={studentsLoading}
-            >
-              <RefreshCw className={`mr-2 h-4 w-4 ${studentsLoading ? "animate-spin" : ""}`} />
-              Recharger les étudiants
-            </Button>
-          </div>
-          <Field label="Étudiant" error={errors.etudiantId?.message}>
-            {studentsError ? (
-              <p className="text-xs text-destructive">
-                Impossible de charger les étudiants : {studentsError.message}
-              </p>
-            ) : studentsLoading ? (
-              <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                Chargement des étudiants…
-              </div>
-            ) : (
-              <Select
-                value={etudiantId}
-                onValueChange={(v) => setValue("etudiantId", v)}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Sélectionner un étudiant…" />
-                </SelectTrigger>
-                <SelectContent>
-                  {filteredStudents.length === 0 ? (
-                    <SelectItem value="none" disabled>
-                      Aucun étudiant pour cette section/classe
-                    </SelectItem>
-                  ) : (
-                    filteredStudents.map((s) => (
-                      <SelectItem key={s.id} value={s.id}>
-                        {s.nom} {s.prenom}
-                        {s.classe ? ` — ${s.classe}` : ""}
-                      </SelectItem>
-                    ))
-                  )}
-                </SelectContent>
-              </Select>
-            )}
-          </Field>
-
-          <Field label="Matière" error={errors.matiereId?.message}>
-            {subjectsError ? (
-              <p className="text-xs text-destructive">
-                Impossible de charger vos matières : {subjectsError.message}
-              </p>
-            ) : subjectsLoading ? (
-              <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                Chargement des matières…
-              </div>
-            ) : (
-              <Select
-                value={matiereId}
-                onValueChange={(v) => setValue("matiereId", v)}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Sélectionner une matière…" />
-                </SelectTrigger>
-                <SelectContent>
-                  {subjects.length === 0 ? (
-                    <SelectItem value="none" disabled>
-                      Aucune matière disponible
-                    </SelectItem>
-                  ) : (
-                    subjects.map((m) => (
-                      <SelectItem key={m.id} value={m.id}>
-                        {m.intitule} (×{m.coefficient})
-                      </SelectItem>
-                    ))
-                  )}
-                </SelectContent>
-              </Select>
-            )}
-          </Field>
-
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="Type de note" error={errors.type?.message}>
-              <Select
-                value={type}
-                onValueChange={(v) =>
-                  setValue("type", v as CreateValues["type"])
-                }
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Type…" />
-                </SelectTrigger>
-                <SelectContent>
-                  {TYPE_OPTIONS.map((t) => (
-                    <SelectItem key={t.value} value={t.value}>
-                      {t.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-
-            <Field label="Note / 20" error={errors.valeur?.message}>
-              <Input
-                type="number"
-                step="0.25"
-                min="0"
-                max="20"
-                {...register("valeur", { valueAsNumber: true })}
-              />
-            </Field>
-          </div>
-
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>
-              Annuler
-            </Button>
-            <Button
-              type="submit"
-              disabled={
-                submitting ||
-                subjectsLoading ||
-                studentsLoading
-              }
-            >
-              {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-              Enregistrer la note
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-interface NoteEditDialogProps {
-  note: Note;
-  submitting: boolean;
-  onClose: () => void;
-  onSubmit: (v: EditValues) => Promise<void> | void;
-}
-
-function NoteEditDialog({
-  note,
-  submitting,
-  onClose,
-  onSubmit,
-}: NoteEditDialogProps) {
-  const {
-    register,
-    handleSubmit,
-    watch,
-    setValue,
-    formState: { errors },
-  } = useForm<EditValues>({
-    resolver: zodResolver(editSchema),
-    defaultValues: {
-      type: note.type,
-      valeur: note.valeur,
-    },
-  });
-
-  const type = watch("type");
-
-  return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-lg max-h-[90vh] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle>Modifier la note</DialogTitle>
-          <DialogDescription>
-            Modification de la note de {note.etudiantNom} {note.etudiantPrenom} en{" "}
-            {note.matiereIntitule} (opération SOAP modifierNote).
-          </DialogDescription>
-        </DialogHeader>
-        <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
-          <div className="rounded-md border border-border bg-muted/30 p-3 text-xs text-muted-foreground space-y-1">
-            <p>
-              <span className="text-muted-foreground">Étudiant :</span>{" "}
-              <span className="font-medium text-foreground">
-                {note.etudiantNom} {note.etudiantPrenom}
-              </span>
-            </p>
-            <p>
-              <span className="text-muted-foreground">Matière :</span>{" "}
-              <span className="font-medium text-foreground">
-                {note.matiereIntitule} (×{note.coefficient})
-              </span>
-            </p>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="Type de note" error={errors.type?.message}>
-              <Select
-                value={type}
-                onValueChange={(v) =>
-                  setValue("type", v as EditValues["type"])
-                }
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Type…" />
-                </SelectTrigger>
-                <SelectContent>
-                  {TYPE_OPTIONS.map((t) => (
-                    <SelectItem key={t.value} value={t.value}>
-                      {t.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-
-            <Field label="Note / 20" error={errors.valeur?.message}>
-              <Input
-                type="number"
-                step="0.25"
-                min="0"
-                max="20"
-                {...register("valeur", { valueAsNumber: true })}
-              />
-            </Field>
-          </div>
-
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>
-              Annuler
-            </Button>
-            <Button type="submit" disabled={submitting}>
-              {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-              Enregistrer
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
   );
 }
